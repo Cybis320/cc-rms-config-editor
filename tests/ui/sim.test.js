@@ -95,4 +95,9 @@ ok(t1.q.continuous_capture_quota >= S.stillsSafeQuota(tb), 'even at the one-day 
 a = S.autotune({ ...tb, stations: 12 }, opts);
 ok(!a.ok && /one day/.test(a.reason), 'twelve such stations on the disk: under a day of video each — no fit, said so');
 
+// restarts make sessions per night fractional: a night is still a whole number of directories
+a = S.autotune({ ...tb, sessions: 1.1 }, opts);
+ok(a.ok && a.result.kept.capt.min >= a.N - 0.01, 'sessions 1.1: the tune fits and keeps the captured nights it promises');
+ok(S.autotune({ ...tb, sessions: 1.1, raw_video_save: false }, { ...opts, capt_nights: 1 }).ok, '... down to one captured night without raw video');
+
 process.exit(failed ? 1 : 0);

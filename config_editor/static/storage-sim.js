@@ -276,7 +276,9 @@
     // precious: D days of raw video, N nights of CapturedFiles
     const N = o.capt_nights != null ? o.capt_nights : Math.max(1, Math.round(D));
     const perSession = p.captured_gb / sess;
-    const capt = (N * sess + 0.5) * perSession;           // objectsToDelete keeps whole dirs under the allowance
+    // objectsToDelete keeps whole dirs under the allowance: N nights are a whole number
+    // of directories, rounded up when restarts make sessions per night fractional
+    const capt = (up(N * sess) + 0.5) * perSession;
     q.capt_dirs_to_keep = up(N * sess) + 1;
     // timelapses and frame times share continuous_capture_quota, which deletes by age
     // across video, frames and times: they live as long as the raw video, no longer
