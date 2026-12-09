@@ -70,6 +70,13 @@ def test_longest_night():
     assert storage.longest_night_hours(0) == pytest.approx(12 - 2 * 5.43 / 15 / math.cos(math.radians(23.44)), abs=0.05)
 
 
+def test_shortest_night():
+    assert storage.longest_night_hours(33.58, shortest=True) == pytest.approx(9.0, abs=0.3)
+    assert storage.longest_night_hours(-33.58, shortest=True) == pytest.approx(
+        storage.longest_night_hours(33.58, shortest=True))
+    assert storage.longest_night_hours(0, shortest=True) == pytest.approx(storage.longest_night_hours(0), abs=0.01)
+
+
 def test_shared_disk_overcommitted_is_flagged_and_suggestion_fits(tmp_path):
     fleet, disk = fleet_of(tmp_path)
     g = storage.plan(fleet, disk)["disks"][0]
@@ -164,7 +171,8 @@ def test_measure_per_night_sizes(tmp_path):
     assert m["bz2_files_per_session"] == 2
     assert m["frames_gb"] == pytest.approx(3 * MB / GB)
     png = m["stills"]["png"]
-    assert (png["width"], png["height"]) == (1000, 500) and png["files"] == 60   # the newest hour skipped
+    assert (png["width"], png["height"]) == (1000, 500) and png["files"] == 70   # the newest hour skipped
+    assert png["modes"]["x"]["files"] == 70                                      # no _d / _n in the names
     assert png["bpp"] == pytest.approx(1_000_000 / 500_000)                      # 90th percentile: 1,000 kB
     assert "jpg" not in m["stills"]
     assert m["times_gb"] is None and m["logs_gb"] is None                    # nothing there
@@ -231,3 +239,94 @@ def test_disk_size_excludes_the_root_reserve(tmp_path):
     used = (st.f_blocks - st.f_bfree) * st.f_frsize / GB
     assert d["total_gb"] == pytest.approx(used + d["free_gb"], rel=1e-6)    # what RMS can fill
     assert d["reserved_gb"] == pytest.approx((st.f_bfree - st.f_bavail) * st.f_frsize / GB)
+
+
+def _png16_head(w, h):
+    return _png_head(w, h) + bytes([16])
+
+
+def test_stacked_stills_are_measured_as_what_they_are_per_mode(tmp_path):
+    """frame_stack saves 16-bit PNGs whatever frame_file_type says, and a day frame is
+    twice a night one: the type comes from the files, the size per mode."""
+    data = tmp_path / "RMS_data" / "XX0001"
+    for h in range(6):
+        day = h >= 3
+        for i in range(10):
+            _write(data / "FramesFiles" / "2026" / "20261205-339" / ("20261205-339_%02d" % h) /
+                   ("XX0001_20261205_%02d00%02d_000_%s.png" % (h, i, "d" if day else "n")),
+                   4_000_000 if day else 2_000_000, _png16_head(1000, 500))
+    st = storage.measure(str(data), "XX0001", {})["stills"]
+    assert set(st) == {"png16"}
+    assert st["png16"]["modes"]["n"]["bpp"] == pytest.approx(4.0) and st["png16"]["modes"]["n"]["files"] == 30
+    assert st["png16"]["modes"]["d"]["bpp"] == pytest.approx(8.0) and st["png16"]["modes"]["d"]["files"] == 20
+
+
+def test_a_mode_without_files_now_is_remembered(tmp_path):
+    now = 1_800_000_000.0
+    day = {"png16": {"bpp": 2.4, "mb": 5, "width": 1920, "height": 1080, "files": 9,
+                     "modes": {"d": {"bpp": 2.4, "files": 9, "at": now - 86400}}}}
+    night = {"png16": {"bpp": 1.0, "mb": 2, "width": 1920, "height": 1080, "files": 5,
+                       "modes": {"n": {"bpp": 1.0, "files": 5}}}}
+    got = storage._remember_stills(json.loads(json.dumps(night)), day, now)
+    assert got["png16"]["modes"]["n"]["at"] == now
+    assert got["png16"]["modes"]["d"] == {"bpp": 2.4, "files": 9, "at": now - 86400}
+    # ... but not for ever, and a type gone from the disk comes back whole
+    old = {"jpg": {"width": 1920, "height": 1080, "modes": {"d": {"bpp": 0.1, "files": 3, "at": now - 86400},
+                                                             "n": {"bpp": 0.2, "files": 3, "at": now - 40 * 86400}}}}
+    got = storage._remember_stills(json.loads(json.dumps(night)), old, now)
+    assert set(got["jpg"]["modes"]) == {"d"} and got["jpg"]["width"] == 1920
+
+
+def test_measured_video_rate(tmp_path):
+    data = tmp_path / "RMS_data" / "XX0001"
+    for h, mb in enumerate((450, 9000, 4500, 100)):          # the newest hour is still filling
+        _write(data / "VideoFiles" / "2026" / "20261205-339" / ("20261205-339_%02d" % h) / "v.mkv", mb * 1000)
+    assert storage.measure(str(data), "XX0001", {})["video_mbps"] == pytest.approx(9_000_000 * 8 / 3600 / 1e6)
+    assert storage.measure(str(tmp_path / "none"), "XX0001", {})["video_mbps"] is None
+
+
+def test_other_data_is_the_used_space_that_is_not_the_stations(tmp_path):
+    import os
+    a, b = tmp_path / "RMS_data" / "A", tmp_path / "RMS_data" / "B"
+    a.mkdir(parents=True); b.mkdir()
+    trees = {str(a): 100 * GB, str(b): 50 * GB}
+    st = os.statvfs(tmp_path)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    # the same directory twice, and one inside another, count once
+    o = storage.disk_other([str(a), str(b), str(a), str(a / "sub")], [],
+                           tree=lambda paths: sum(trees[p] for p in paths))
+    assert o["rms_gb"] == pytest.approx(150) and o["other_gb"] == pytest.approx(max(0, used / GB - 150))
+    assert o["podsky"] is None
+    assert storage.disk_other([str(tmp_path / "nowhere")], []) is None
+
+
+def test_podsky_growth_is_projected_from_its_recent_days(tmp_path):
+    state = tmp_path / "podsky"
+    MB = 1024 ** 2
+    for i in range(4):                                       # four days of 10 kept: six more to come
+        _write(state / "days" / ("2026120%d" % (i + 1)) / "pod.loss", (3 if i < 3 else 1) * MB)
+    for i in range(31):                                      # more nights than kept: steady
+        _write(state / "nights" / ("202611%02d" % (i + 1)) / "maps.bin", 1 * MB)
+    p = storage.podsky_state(str(state), tree=lambda paths: 41 * MB)
+    assert p["gb"] == pytest.approx(41 * MB / GB)
+    assert p["grows_gb"] == pytest.approx((10 * 3 - 10) * MB / GB)
+    assert storage.podsky_state(str(tmp_path / "none")) is None
+
+
+def test_other_data_counts_against_the_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "MEASURE_CACHE", tmp_path / "measured.json")
+    monkeypatch.setattr(storage, "_measured", None)
+    fleet, disk = fleet_of(tmp_path, n=6, total_gb=20000)
+    g = storage.plan(fleet, disk)["disks"][0]
+    room = g["total_gb"] - g["sum_quota_gb"] - g["sum_reserve_gb"]
+    assert g["fits"] and room > 10
+    storage._cache()[storage._disk_key(g["mount"])] = {
+        "at": 1.0, "v": storage.MEASURE_VERSION,
+        "other": {"other_gb": room, "used_gb": 0, "rms_gb": 0,
+                  "podsky": {"dir": "x", "gb": 20.0, "grows_gb": 5.0}}}
+    g2 = storage.plan(fleet, disk)["disks"][0]
+    assert g2["other_gb"] == pytest.approx(room + 5) and g2["fits"] is False
+    assert g2["suggestion"]["per_station_gb"] < g["suggestion"]["per_station_gb"]
+    msg = storage.checks(fleet, disk)[0]["message"]
+    assert "not RMS's (podsky 20 GB, growing to 25)" in msg
+    assert storage.sim_inputs(fleet, disk)["disks"][0]["other"]["projected_gb"] == pytest.approx(room + 5)

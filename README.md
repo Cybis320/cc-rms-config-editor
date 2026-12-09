@@ -235,6 +235,17 @@ waits ~25 h, beside 25 h of video. Below ~25 h of video + stills (about 300 GB a
 carries the backlog, warns about that and about an `extra_space_gb` that does not
 cover what the reserve misses, and the auto-tune never goes below it. (`frame_file_type: jpg` makes them far smaller.)
 
+The type of the stills is read from the files, not from the config. With
+`frame_stack` above 1 (RMS branches that save burst-stacked frames) they are
+16-bit PNGs whatever `frame_file_type` says: 4-5 MB each by day at 1080p, about
+2 MB at night, 50-75 GB a day per station. They are sized per mode (the `_d` /
+`_n` their names end with), and the slider is the mean still of the worst day:
+the longest day when day frames are the bigger ones. The timelapse removes a
+mode's stills soon after the mode ends, so a measurement at night finds no day
+frames: the last ones measured are remembered for two weeks, and until both
+modes have been seen the page says the size is partly measured. A simulator
+that took such stills for jpgs, with podsky beside them, filled a disk.
+
 Raw video comes from the declared `raw_video_bitrate_mbps` (RMS `alpha2`; take
 the camera's encoder setting and allow for overshoot, often 20–25% above a
 nominal CBR). Every other size per night — CapturedFiles, ArchivedFiles, bz2,
@@ -245,6 +256,19 @@ and can be moved too. So can the number of stations and the disk size, to plan
 a new camera. The disk size is what RMS can fill: used + available, without the
 blocks the filesystem reserves for root (5% on ext4 — RMS gets "No space left"
 there; planning on the full size once filled a disk).
+
+**Other data on the disk** is measured as well: the disk's used space minus the
+stations' `data_dir` trees (`du`, at idle priority), so the system, podsky's
+state and anything else RMS never deletes come off the room the stations share.
+podsky (`podsky_state_dir`, where it is on the same disk) prunes its maps by age,
+10 days and 30 nights; until it has run that long the growth still to come is
+projected from its recent days and counted. The slider starts at the measured
+value and can be moved to plan.
+
+The raw video on disk is measured too, as the bitrate of the fullest hour of the
+last day. It never replaces the declared `raw_video_bitrate_mbps` (after a camera
+change the old video says nothing about the next capture), but when it is more
+than 5% above it the page says so, with the GB a day the simulation is missing.
 
 **Auto-tune** (optional) proposes every storage setting from simplified
 assumptions: all stations on the disk alike, the bitrate and sizes as set.
@@ -270,7 +294,7 @@ and journal entry. The simulation engine is `static/storage-sim.js`
 
 The editor also warns, in its banner, when the stations on a disk could hold
 more (`sum(rms_data_quota)`) than the disk has once each keeps its next capture's
-room free — the line past which the free-space loop, not the quotas, does the
+room free and the measured other data is taken off — the line past which the free-space loop, not the quotas, does the
 deleting. `config-editor storage` prints that check per disk.
 
 ## Command line
@@ -315,4 +339,5 @@ re-render while the drawer is open, adjacent rows in the *only varying* view):
 npm install jsdom@22        # once
 node tests/ui/drive.js
 node tests/ui/sim.test.js   # the storage simulator's engine (no jsdom needed)
+node tests/ui/storage.test.js   # the Storage page: what it detects by itself
 ```

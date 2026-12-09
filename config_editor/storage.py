@@ -16,7 +16,19 @@ Quotas are enforced at capture start only, and every station checks the free
 space of the shared disk as if it were alone on it. So a disk is safe when every
 station can sit at its rms_data_quota and still have its reserve free:
 
-    sum(rms_data_quota) + sum(reserve) <= disk size
+    sum(rms_data_quota) + sum(reserve) + other data <= disk size
+
+Two things RMS does not count are measured from the disk instead of assumed:
+
+    stills        the saved frames waiting for their timelapse. With frame_stack they
+                  are 16-bit PNGs whatever frame_file_type says, ~2.5x an 8-bit PNG,
+                  and day (colour) frames are about twice the night's: sized per file
+                  type and per mode, and a mode not on disk right now is remembered
+                  from the last time it was
+    other data    everything on the disk that is not in a station's data_dir (the
+                  system, podsky's state, anything else): the disk's used space minus
+                  the stations' trees. podsky prunes its maps by age, so what it will
+                  hold once it has run that long is projected from its recent days
 
 GB throughout are RMS's GB: 1024**3 bytes.
 """
@@ -28,6 +40,7 @@ import math
 import os
 import re
 import statistics
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -37,13 +50,20 @@ FRAMES_GB = 3            # RMS's fixed allowance for save_frames
 SUN_ALT = -5.43          # RMS starts capture with the Sun 5:26 below the horizon
 DISK_MARGIN = 0.03       # left out of the suggestion: filesystem overhead, logs, databases
 
+STILLS_HOURS = 25        # complete hour directories of stills sampled (a day: both modes when on disk)
+STILLS_MEMORY = 14 * 86400   # a mode's still size is remembered this long after its files are gone
+# podsky keeps the maps of its latest days and nights and prunes the rest (its
+# dayloss.KEEP_DAYS and live.KEEP_MAP_NIGHTS); the pruned days keep small records
+PODSKY_KEEP = {"days": 10, "nights": 30}
+
 QUOTAS = ("rms_data_quota", "arch_dir_quota", "bz2_files_quota", "continuous_capture_quota", "log_files_quota")
 
 
-def longest_night_hours(lat: float, sun_alt: float = SUN_ALT) -> float:
-    """Hours between sunset and sunrise (Sun below ``sun_alt``) at the winter solstice."""
+def longest_night_hours(lat: float, sun_alt: float = SUN_ALT, shortest: bool = False) -> float:
+    """Hours between sunset and sunrise (Sun below ``sun_alt``) at the winter solstice
+    (the summer solstice with ``shortest``)."""
     phi = math.radians(lat)
-    dec = math.radians(-23.44 if lat >= 0 else 23.44)
+    dec = math.radians(-23.44 if (lat >= 0) != shortest else 23.44)
     cos_h = (math.sin(math.radians(sun_alt)) - math.sin(phi) * math.sin(dec)) / (math.cos(phi) * math.cos(dec))
     if cos_h >= 1:
         return 24.0      # polar night
@@ -147,6 +167,7 @@ def station(tid: str, cf, config_dir: Path) -> dict:
         mbps = None
 
     night_h = longest_night_hours(lat)
+    night_min_h = longest_night_hours(lat, shortest=True)
     video_h = 24.0 if continuous else night_h
     ff_gb = night_h * 3600 * fps / 256 * width * height * 4 / GB
     video_gb = video_h * 3600 * mbps * 1e6 / 8 / GB if (raw_video and mbps) else 0.0
@@ -171,6 +192,7 @@ def station(tid: str, cf, config_dir: Path) -> dict:
         "camera_mbps": camera_bitrate_mbps(config_dir, val("Capture", "camera_settings_path")) if raw_video else None,
         "needs_mbps": raw_video and not mbps,
         "night_hours": night_h,
+        "night_hours_min": night_min_h,
         "video_hours": video_h,
         "video_gb": video_gb,
         "ff_gb": ff_gb,
@@ -207,7 +229,10 @@ def plan(fleet, disk=disk_of) -> dict:
         judgeable = d is not None and all(s["quota_on"] and not s["needs_mbps"] for s in st)
         sum_quota = sum(s["quotas"]["rms_data_quota"] for s in st) if judgeable else None
         sum_reserve = sum(s["reserve_gb"] for s in st)
+        other = other_of(d["mount"]) if d else None
+        other_gb = other["projected_gb"] if other else 0.0
         entry = {"mount": d["mount"] if d else None,
+                 "other_gb": other_gb, "other": other,
                  "total_gb": d["total_gb"] if d else None,
                  "free_gb": d["free_gb"] if d else None,
                  "stations": st,
@@ -216,8 +241,8 @@ def plan(fleet, disk=disk_of) -> dict:
                  "sum_reserve_gb": sum_reserve,
                  "fits": None, "suggestion": None}
         if judgeable:
-            entry["fits"] = sum_quota + sum_reserve <= d["total_gb"]
-            per = math.floor((d["total_gb"] * (1 - DISK_MARGIN) - sum_reserve) / len(st))
+            entry["fits"] = sum_quota + sum_reserve + other_gb <= d["total_gb"]
+            per = math.floor((d["total_gb"] * (1 - DISK_MARGIN) - sum_reserve - other_gb) / len(st))
             sug = {}
             for s in st:
                 cc = s["quotas"]["continuous_capture_quota"] + per - s["quotas"]["rms_data_quota"]
@@ -238,14 +263,20 @@ def checks(fleet, disk=disk_of) -> list[dict]:
         if g["fits"] is not False:
             continue
         n = len(g["stations"])
+        also = ""
+        if g["other_gb"] >= 1:
+            pk = (g["other"] or {}).get("podsky")
+            also = ", next to %.0f GB that is not RMS's%s" % (
+                g["other_gb"], " (podsky %.0f GB, growing to %.0f)" % (pk["gb"], pk["gb"] + pk["grows_gb"])
+                if pk and pk["grows_gb"] >= 1 else " (podsky %.0f GB of it)" % pk["gb"] if pk and pk["gb"] >= 1 else "")
         out.append({"station": "disk %s" % g["mount"], "option": "rms_data_quota", "section": "Capture",
                     "page": "/storage",
                     "message": "the %d station%s on it may hold %.0f GB (rms_data_quota) and each reserves room for "
-                               "its next capture (%.0f GB together): %.0f GB on a %.0f GB disk. The quotas alone do not "
+                               "its next capture (%.0f GB together)%s: %.0f GB on a %.0f GB disk. The quotas alone do not "
                                "make room, so RMS's free-space loop deletes the rest at capture start, from whichever "
                                "station starts first (and if the bitrate is higher than declared, the disk fills)"
-                               % (n, "s" if n > 1 else "", g["sum_quota_gb"], g["sum_reserve_gb"],
-                                  g["sum_quota_gb"] + g["sum_reserve_gb"], g["total_gb"])})
+                               % (n, "s" if n > 1 else "", g["sum_quota_gb"], g["sum_reserve_gb"], also,
+                                  g["sum_quota_gb"] + g["sum_reserve_gb"] + g["other_gb"], g["total_gb"])})
     return out
 
 
@@ -260,7 +291,7 @@ def checks(fleet, disk=disk_of) -> list[dict]:
 SIM_OPTIONS = {
     "raw_video_save": False, "continuous_capture": False, "save_frames": True,
     "raw_video_bitrate_mbps": None, "extra_space_gb": 6.0,
-    "frame_file_type": "jpg", "frame_save_aligned_interval": 5.0, "jpgs_quality": 90,
+    "frame_file_type": "jpg", "frame_save_aligned_interval": 5.0, "jpgs_quality": 90, "frame_stack": 1,
     "capt_dirs_to_keep": 8, "arch_dirs_to_keep": 20, "bz2_files_to_keep": 20,
     "frame_days_to_keep": 4, "video_days_to_keep": 2, "times_days_to_keep": 8, "logdays_to_keep": 30,
     "quota_management_enabled": False, "rms_data_quota": None, "arch_dir_quota": None,
@@ -275,7 +306,7 @@ MEASURE_CACHE = Path(os.environ.get("CONFIG_EDITOR_MEASURED") or
                      (Path.home() / ".local" / "state" / "config-editor" / "measured.json"))
 MEASURE_TTL = 6 * 3600
 # Bump when measure() learns a new size: older cached results lack it and would read as 0
-MEASURE_VERSION = 3
+MEASURE_VERSION = 4
 _measured: dict | None = None     # "data_dir|stationID" -> {"at": epoch, "sizes": {...}}
 _measuring = threading.Lock()
 
@@ -372,9 +403,10 @@ def measure(data_dir: str, sid: str, cfg: dict) -> dict:
     # stills not yet in a timelapse: FramesFiles/<year>/<day>/<hour>/*.png|jpg. They pile
     # up until the daily frames step turns them into the timelapse and deletes them.
     # How many and at what resolution is the config's business; how well one compresses
-    # depends on the sky, so that is measured: bytes per pixel, per file type, at the
-    # 90th percentile of the complete hour directories (night and noisy frames are the
-    # big ones; the newest hour may still be filling).
+    # depends on the sky, so that is measured: bytes per pixel, per file type and per
+    # mode (day frames are colour, night frames grayscale: with frame_stack a day frame
+    # is twice a night one), at the 90th percentile of the last day of complete hour
+    # directories (the newest hour may still be filling).
     hours = []
     try:
         for year in sorted(p for p in frames_dir.iterdir() if p.is_dir()):
@@ -382,7 +414,20 @@ def measure(data_dir: str, sid: str, cfg: dict) -> dict:
                 hours += sorted(p for p in day.iterdir() if p.is_dir())
     except OSError:
         pass
-    out["stills"] = _stills(hours[-7:-1])
+    out["stills"] = _stills(hours[-STILLS_HOURS - 1:-1])
+
+    # raw video actually written: the fullest of the last day's complete hour directories
+    # (VideoFiles/<year>/<day>/<hour>), as a bitrate. Only to tell the operator when the
+    # declared raw_video_bitrate_mbps is below what the camera writes.
+    vhours = []
+    try:
+        for year in sorted(p for p in (root / cfg.get("video_dir", "VideoFiles")).iterdir() if p.is_dir()):
+            for day in sorted(p for p in year.iterdir() if p.is_dir()):
+                vhours += sorted(p for p in day.iterdir() if p.is_dir())
+    except OSError:
+        pass
+    rates = [_size(h) * 8 / 3600 / 1e6 for h in vhours[-STILLS_HOURS - 1:-1]]
+    out["video_mbps"] = max(rates) if rates and max(rates) > 0 else None
 
     # frame-time archives: one per day under TimeFiles/<year>/
     times_dir = root / cfg.get("times_dir", "TimeFiles")
@@ -436,9 +481,26 @@ def _jobs(fleet) -> list[tuple[str, str, str, dict]]:
         sid = raw("stationID", "System") or t.id
         dirs = {k: raw(k) or d for k, d in (("captured_dir", "CapturedFiles"), ("archived_dir", "ArchivedFiles"),
                                             ("frame_dir", "FramesFiles"), ("times_dir", "TimeFiles"),
-                                            ("log_dir", "logs"))}
+                                            ("video_dir", "VideoFiles"), ("log_dir", "logs"))}
+        dirs["podsky_state_dir"] = raw("podsky_state_dir") or os.path.join("~", ".local", "state", "podsky")
         jobs.append(("%s|%s" % (data_dir, sid), data_dir, sid, dirs))
     return jobs
+
+
+def _disk_key(mount) -> str:
+    return "disk|%s" % mount
+
+
+def other_of(mount) -> dict | None:
+    """The last measured non-RMS data of the disk mounted at ``mount`` (see disk_other),
+    with ``projected_gb``: other_gb plus what podsky will still gain."""
+    hit = _cache().get(_disk_key(mount)) if mount else None
+    if not _current(hit) or not hit.get("other"):
+        return None
+    o = dict(hit["other"])
+    o["projected_gb"] = o["other_gb"] + ((o.get("podsky") or {}).get("grows_gb") or 0.0)
+    o["at"] = hit["at"]
+    return o
 
 
 def _current(entry) -> bool:
@@ -461,8 +523,23 @@ def measure_all(fleet) -> None:
         return
     try:
         cache = _cache()
+        by_disk: dict = {}
         for key, data_dir, sid, dirs in _jobs(fleet):
-            cache[key] = {"at": time.time(), "v": MEASURE_VERSION, "sizes": measure(data_dir, sid, dirs)}
+            sizes = measure(data_dir, sid, dirs)
+            old = cache.get(key)
+            sizes["stills"] = _remember_stills(sizes.get("stills") or {},
+                                               old["sizes"].get("stills") if _current(old) else None, time.time())
+            cache[key] = {"at": time.time(), "v": MEASURE_VERSION, "sizes": sizes}
+            d = disk_of(data_dir)
+            if d:
+                g = by_disk.setdefault(d["mount"], ([], []))
+                g[0].append(data_dir)
+                g[1].append(dirs["podsky_state_dir"])
+        # what each disk holds that is not RMS's (the stations' trees are walked by du)
+        for mount, (data_dirs, podsky_dirs) in by_disk.items():
+            other = disk_other(data_dirs, podsky_dirs)
+            if other is not None:
+                cache[_disk_key(mount)] = {"at": time.time(), "v": MEASURE_VERSION, "other": other}
         try:
             MEASURE_CACHE.parent.mkdir(parents=True, exist_ok=True)
             MEASURE_CACHE.write_text(json.dumps(cache), encoding="utf-8")
@@ -506,31 +583,163 @@ def image_size(path: Path) -> tuple[int, int] | None:
     return None
 
 
+def _png_depth(path: Path) -> int | None:
+    """Bit depth of a PNG from its header (16 for RMS's stacked frames)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(26)
+    except OSError:
+        return None
+    return head[24] if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) > 24 else None
+
+
 def _stills(hour_dirs: list[Path]) -> dict:
-    """``{type: {"bpp", "mb", "width", "height", "files"}}`` for the stills in ``hour_dirs``:
-    bytes per pixel at the 90th percentile of the file sizes, per file type."""
-    sizes: dict = {}
+    """``{type: {"bpp", "mb", "width", "height", "files", "modes"}}`` for the stills in
+    ``hour_dirs``: bytes per pixel at the 90th percentile of the file sizes.
+
+    ``type`` is what the files are, not what the config says: ``jpg``, ``png`` or
+    ``png16`` (a 16-bit PNG, which is what frame_stack saves whatever frame_file_type
+    is; read from one file's header per hour and mode). ``modes`` splits the type by
+    capture mode, from the ``_d`` / ``_n`` the file names end with (``x`` without):
+    ``{mode: {"bpp", "files"}}``.
+    """
+    sizes: dict = {}        # type -> mode -> [bytes]
     sample: dict = {}
     for d in hour_dirs:
+        depth: dict = {}    # mode -> type of this hour's PNGs
         try:
             for p in d.iterdir():
                 ext = p.suffix.lower().lstrip(".")
                 ext = "jpg" if ext == "jpeg" else ext
-                if ext in ("png", "jpg") and p.is_file():
-                    sizes.setdefault(ext, []).append(p.stat().st_size)
-                    sample.setdefault(ext, p)
+                if ext not in ("png", "jpg") or not p.is_file():
+                    continue
+                mode = p.stem[-1] if p.stem[-2:] in ("_d", "_n") else "x"
+                kind = ext
+                if ext == "png":
+                    if mode not in depth:
+                        depth[mode] = "png16" if _png_depth(p) == 16 else "png"
+                    kind = depth[mode]
+                sizes.setdefault(kind, {}).setdefault(mode, []).append(p.stat().st_size)
+                sample.setdefault(kind, p)
         except OSError:
             pass
     out = {}
-    for ext, v in sizes.items():
-        dims = image_size(sample[ext])
+    for kind, by_mode in sizes.items():
+        dims = image_size(sample[kind])
         if not dims or not dims[0] or not dims[1]:
             continue
-        v.sort()
-        p90 = v[min(len(v) - 1, int(0.9 * len(v)))]
-        out[ext] = {"bpp": p90 / (dims[0] * dims[1]), "mb": p90 / 1024 ** 2,
-                    "width": dims[0], "height": dims[1], "files": len(v)}
+        px = dims[0] * dims[1]
+
+        def p90(v):
+            v = sorted(v)
+            return v[min(len(v) - 1, int(0.9 * len(v)))]
+
+        every = [x for v in by_mode.values() for x in v]
+        out[kind] = {"bpp": p90(every) / px, "mb": p90(every) / 1024 ** 2,
+                     "width": dims[0], "height": dims[1], "files": len(every),
+                     "modes": {m: {"bpp": p90(v) / px, "files": len(v)} for m, v in by_mode.items()}}
     return out
+
+
+def _remember_stills(new: dict, old: dict | None, now: float) -> dict:
+    """``new`` with each mode stamped with when it was seen, plus the modes of ``old``
+    that have no files now. The timelapse removes a mode's stills soon after the mode
+    ends, so at night there are no day frames to measure: the last ones measured stand
+    in for STILLS_MEMORY."""
+    for kind in new.values():
+        for m in kind["modes"].values():
+            m["at"] = now
+    for kind, was in (old or {}).items():
+        for mode, m in (was.get("modes") or {}).items():
+            if now - m.get("at", 0) > STILLS_MEMORY:
+                continue
+            have = new.setdefault(kind, {"bpp": None, "mb": None, "width": was.get("width"),
+                                         "height": was.get("height"), "files": 0, "modes": {}})
+            have["modes"].setdefault(mode, m)
+    return new
+
+
+# --- what else is on the disk ----------------------------------------------------
+
+def tree_bytes(paths: list[str]) -> int | None:
+    """Disk space the trees under ``paths`` take together, on their own filesystems,
+    hard links counted once. ``du`` at idle priority: capture is running. None when it
+    cannot be told."""
+    paths = [p for p in paths if os.path.isdir(p)]
+    if not paths:
+        return 0
+    cmd = ["du", "-sx", "-c", "--block-size=1", "--"] + paths
+    for prefix in (["ionice", "-c3", "nice", "-n", "19"], ["nice", "-n", "19"], []):
+        try:
+            r = subprocess.run(prefix + cmd, capture_output=True, text=True, timeout=1800)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        if lines and lines[-1].split()[0].isdigit():      # the "total" line, even when a file vanished meanwhile
+            return int(lines[-1].split()[0])
+    return None
+
+
+def _roots(paths: list[str]) -> list[str]:
+    """``paths`` resolved, without duplicates and without those inside another."""
+    real = sorted({os.path.realpath(os.path.expanduser(p)) for p in paths})
+    return [p for p in real if not any(p != q and p.startswith(q.rstrip("/") + "/") for q in real)]
+
+
+def podsky_state(state_dir: str, tree=tree_bytes) -> dict | None:
+    """``{dir, gb, grows_gb}`` for podsky's state directory, None where there is none.
+
+    ``grows_gb`` is what it will still gain: podsky keeps the maps of its latest
+    PODSKY_KEEP days and nights, so until it has run that long (or after its days got
+    bigger) the kept ones add up to more than is there now. A kept day is taken as the
+    median of the last five complete ones.
+    """
+    root = Path(state_dir).expanduser()
+    if not root.is_dir():
+        return None
+    total = tree([str(root)])
+    if total is None:
+        return None
+    grows = 0.0
+    for kind, keep in PODSKY_KEEP.items():
+        try:
+            dated = sorted(p for p in (root / kind).iterdir() if p.is_dir() and re.fullmatch(r"\d{8}", p.name))
+        except OSError:
+            continue
+        recent = [_size(p) for p in dated[-keep:]]
+        full = recent[-6:-1]                     # the newest is still filling
+        if full:
+            grows += max(0.0, keep * statistics.median(full) - sum(recent))
+    return {"dir": str(root), "gb": total / GB, "grows_gb": grows / GB}
+
+
+def disk_other(data_dirs: list[str], podsky_dirs: list[str], tree=tree_bytes) -> dict | None:
+    """What the filesystem of ``data_dirs`` holds besides them: ``{other_gb, used_gb,
+    rms_gb, podsky}``. ``other_gb`` is the used space minus the stations' trees: the
+    system, podsky's state, whatever else lives there. RMS deletes none of it."""
+    roots = [p for p in _roots(data_dirs) if os.path.isdir(p)]
+    if not roots:
+        return None
+    try:
+        st = os.statvfs(roots[0])
+        dev = os.stat(roots[0]).st_dev
+    except OSError:
+        return None
+    rms = tree(roots)
+    if rms is None:
+        return None
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    podsky = None
+    for d in _roots(podsky_dirs):
+        try:
+            same = os.stat(d).st_dev == dev
+        except OSError:
+            continue
+        # inside a data_dir it is already in the stations' trees
+        if same and not any(d.startswith(r.rstrip("/") + "/") or d == r for r in roots):
+            podsky = podsky_state(d, tree)
+            break
+    return {"other_gb": max(0.0, (used - rms) / GB), "used_gb": used / GB, "rms_gb": rms / GB, "podsky": podsky}
 
 
 def _parse(value, default):
@@ -571,10 +780,12 @@ def sim_inputs(fleet, disk=disk_of) -> dict:
         g = groups.setdefault(key, {"mount": d["mount"] if d else None,
                                     "total_gb": d["total_gb"] if d else None,
                                     "free_gb": d["free_gb"] if d else None,
-                                    "reserved_gb": d.get("reserved_gb", 0) if d else 0, "stations": []})
+                                    "reserved_gb": d.get("reserved_gb", 0) if d else 0,
+                                    "other": other_of(d["mount"]) if d else None, "stations": []})
         g["stations"].append({
             "id": t.id, "data_dir": s["data_dir"], "settings": settings, "present": present,
-            "night_hours": s["night_hours"], "ff_gb": s["ff_gb"], "camera_mbps": s["camera_mbps"],
+            "night_hours": s["night_hours"], "night_hours_min": s["night_hours_min"],
+            "ff_gb": s["ff_gb"], "camera_mbps": s["camera_mbps"],
             "width": _num(raw("width")) or 1280, "height": _num(raw("height")) or 720,
             "measured": hit["sizes"] if hit else None, "measured_at": hit["at"] if hit else None,
         })

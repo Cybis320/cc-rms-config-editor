@@ -147,13 +147,16 @@ function controlSpec(d) {
     { group: 'Camera', note: 'What each station writes. The bitrate is the one number RMS cannot know: declare what the camera really writes (often 20–25% above its nominal CBR).' },
     { key: 'raw_video_save', rms: true, type: 'bool' },
     { key: 'mbps', rms: 'raw_video_bitrate_mbps', min: 0, max: 60, step: 0.5, unit: 'Mbps', nullable: true,
-      hint: () => { const c = d.stations.find((s) => s.camera_mbps); return c ? `camera encoder set to ${fmt(c.camera_mbps, 1)} Mbps` : ''; } },
+      hint: () => { const c = d.stations.find((s) => s.camera_mbps); const m = measuredMbps();
+        return [c ? `camera encoder set to ${fmt(c.camera_mbps, 1)} Mbps` : '', m ? `the video on disk runs at ${fmt(m, 1)} Mbps (fullest hour of the last day)` : ''].filter(Boolean).join(' · '); } },
     { key: 'continuous_capture', rms: true, type: 'bool', hint: () => P.continuous_capture ? 'raw video all day' : `raw video for the night (${fmt(P.night_hours, 1)} h at the longest)` },
     { key: 'save_frames', rms: true, type: 'bool' },
-    { key: 'frame_file_type', rms: true, type: 'choice', choices: ['png', 'jpg'] },
-    { key: 'jpgs_quality', rms: true, min: 50, max: 100, step: 1, unit: '', hint: () => P.frame_file_type === 'jpg' ? '' : 'used only with jpg' },
+    { key: 'frame_file_type', rms: true, type: 'choice', choices: ['png', 'jpg'], hint: () => P.frame_stack > 1 ? 'not used: frame_stack saves 16-bit PNG whatever this says' : '' },
+    ...(P.frame_stack > 1 || d.stations.some((s) => s.present.frame_stack) ? [{ key: 'frame_stack', rms: true, min: 1, max: 32, step: 1, unit: 'frames',
+      hint: () => P.frame_stack > 1 ? 'each still is the mean of this many frames, saved as a 16-bit PNG (~2.5× an 8-bit one)' : '1 = off' }] : []),
+    { key: 'jpgs_quality', rms: true, min: 50, max: 100, step: 1, unit: '', hint: () => stillType() === 'jpg' ? '' : 'used only with jpg' },
     { key: 'frame_save_aligned_interval', rms: true, min: 1, max: 60, step: 1, unit: 's', hint: () => `${fmt(3600 / P.frame_save_aligned_interval)} stills an hour` },
-    { key: 'still_mb', label: 'size of one still', min: 0.01, max: 6, step: 0.01, unit: 'MB', perType: true,
+    { key: 'still_mb', label: 'size of one still', min: 0.01, max: 12, step: 0.01, unit: 'MB', perType: true,
       hint: () => stillHint() },
     { key: 'sessions', label: 'capture sessions per night', min: 1, max: 6, step: 0.1, unit: '',
       hint: () => 'every restart starts another captured and archived directory — the *_dirs_to_keep limits count directories' },
@@ -191,7 +194,8 @@ function controlSpec(d) {
     { group: 'Disk' },
     { key: 'stations', label: 'stations on this disk', min: 1, max: 16, step: 1, unit: '' },
     { key: 'disk_gb', label: 'disk size RMS can fill', hint: () => d.reserved_gb ? `the filesystem keeps another ${fmt(d.reserved_gb)} GB for root, which RMS cannot write to` : '', min: 100, max: Math.max(20000, Math.ceil((d.total_gb || 0) * 2)), step: 10, unit: 'GB' },
-    { key: 'other_gb', label: 'other data on the disk', min: 0, max: 2000, step: 10, unit: 'GB' },
+    { key: 'other_gb', label: 'other data on the disk', min: 0, max: Math.max(2000, Math.ceil((d.total_gb || 0) / 2)), step: 1, unit: 'GB', measured: true,
+      hint: () => otherHint() },
   ];
 }
 
@@ -210,8 +214,8 @@ function initParams(keepMeasuredEdits) {
   const avg = (k, dflt) => { const v = st.map((s) => s.measured && s.measured[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : dflt; };
   const prev = P;
   P = { ...orig, mbps: orig.raw_video_bitrate_mbps,
-    stations: st.length, disk_gb: Math.round(d.total_gb || 1000), other_gb: 0,
-    night_hours: s0.night_hours, ff_gb: s0.ff_gb, width: s0.width, height: s0.height,
+    stations: st.length, disk_gb: Math.round(d.total_gb || 1000), other_gb: d.other ? Math.ceil(d.other.projected_gb) : 0,
+    night_hours: s0.night_hours, night_hours_min: s0.night_hours_min, ff_gb: s0.ff_gb, width: s0.width, height: s0.height,
     sessions: +avg('sessions', 1).toFixed(1), bz2_files_per_session: Math.round(avg('bz2_files_per_session', 2)),
     captured_gb: +avg('captured_gb', 15).toFixed(1), archived_gb: +avg('archived_gb', 0.5).toFixed(2),
     bz2_gb: +avg('bz2_gb', 0.2).toFixed(2), frames_gb: +avg('frames_gb', 0.1).toFixed(2),
@@ -219,57 +223,101 @@ function initParams(keepMeasuredEdits) {
     times_gb: +avg('times_gb', 0.01).toFixed(3), logs_gb: +avg('logs_gb', 0.01).toFixed(3) };
   delete P.raw_video_bitrate_mbps;
   // a fresh measurement only moves the size sliders nobody touched
-  const MEASURED = ['sessions', 'bz2_files_per_session', 'captured_gb', 'archived_gb', 'bz2_gb', 'frames_gb', 'times_gb', 'logs_gb'];
+  const MEASURED = ['sessions', 'bz2_files_per_session', 'captured_gb', 'archived_gb', 'bz2_gb', 'frames_gb', 'times_gb', 'logs_gb', 'other_gb'];
   if (keepMeasuredEdits && prev) {
-    for (const k of Object.keys(prev)) if (!MEASURED.includes(k) && k !== 'still_mb' && k !== 'still_src' && k !== 'still_n' || edited.has(k)) P[k] = prev[k];
+    for (const k of Object.keys(prev)) if (!MEASURED.includes(k) && !/^still_/.test(k) || edited.has(k)) P[k] = prev[k];
     // per type: keep what the operator set, take fresh measurements for the rest
-    for (const t of ['png', 'jpg']) if (prev.still_src[t] === 'set') { P.still_mb[t] = prev.still_mb[t]; P.still_src[t] = 'set'; }
+    for (const t of STILL_TYPES) if (prev.still_src[t] === 'set') { P.still_mb[t] = prev.still_mb[t]; P.still_src[t] = 'set'; }
   }
   if (!keepMeasuredEdits) edited = new Set();
 }
 
 // --- stills ------------------------------------------------------------------
 // How many stills and at what resolution is the config's; how well one compresses
-// depends on the sky and is measured (bytes per pixel, 90th percentile, per type).
+// depends on the sky and is measured (bytes per pixel, 90th percentile), per type of
+// file actually on disk and per mode: day frames are colour, night frames grayscale.
+// With frame_stack the files are 16-bit PNGs ("png16") whatever frame_file_type says.
 // Until a type has been measured, a conservative estimate from test frames: PNG level 3
-// of 1080p sky ran 0.45-0.70 B/px; JPEG ~0.28 B/px at quality 100, ~0.06-0.09 at 90.
-function stillEstimateBpp(type, quality) {
+// of 1080p sky ran 0.45-0.70 B/px; JPEG ~0.28 B/px at quality 100, ~0.06-0.09 at 90;
+// 8-frame 16-bit stacks ran ~2.1-2.5 B/px by day (colour) and ~1 B/px at night.
+const STILL_TYPES = ['png', 'jpg', 'png16'];
+const stillType = () => (P.frame_stack > 1 ? 'png16' : P.frame_file_type);
+
+function stillEstimateBpp(type, quality, mode) {
+  if (type === 'png16') return mode === 'd' ? 2.6 : 1.1;
   if (type === 'png') return 1.0;
   const q = Math.max(50, Math.min(100, quality || 90));
   const bpp = q >= 90 ? 0.09 + (q - 90) / 10 * 0.19 : 0.04 + (q - 50) / 40 * 0.05;
   return bpp * 1.25;
 }
 
+// what was measured, per type and mode: the largest station's p90 (names without a
+// mode count for both)
 function stillParams(st) {
-  const px = (st[0].width || 1280) * (st[0].height || 720);
-  const out = { still_mb: {}, still_src: {}, still_n: {} };
-  for (const t of ['png', 'jpg']) {
-    const m = st.map((s) => s.measured && s.measured.stills && s.measured.stills[t]).filter(Boolean);
-    if (m.length) {
-      out.still_mb[t] = +(Math.max(...m.map((x) => x.bpp)) * px / 1048576).toFixed(2);   // the largest station's p90
-      out.still_src[t] = 'measured'; out.still_n[t] = m.reduce((a, x) => a + x.files, 0);
-    } else {
-      out.still_mb[t] = null; out.still_src[t] = 'estimate';
-    }
+  const out = { still_mb: {}, still_src: {}, still_n: {}, still_modes: {} };
+  for (const t of STILL_TYPES) {
+    const all = st.map((s) => s.measured && s.measured.stills && s.measured.stills[t] && s.measured.stills[t].modes).filter(Boolean);
+    const mode = (k) => { const v = all.map((m) => m[k] || m.x).filter(Boolean); return v.length ? { bpp: Math.max(...v.map((x) => x.bpp)), files: v.reduce((a, x) => a + x.files, 0) } : null; };
+    out.still_modes[t] = { d: mode('d'), n: mode('n') };
+    out.still_mb[t] = null; out.still_src[t] = 'estimate';
+    out.still_n[t] = all.reduce((a, m) => a + Object.values(m).reduce((b, x) => b + x.files, 0), 0);
   }
   return out;
 }
 
-// the size used for the current type (estimates follow jpgs_quality until measured or set)
+// bytes per pixel of one mode's stills: measured, else what stands in for it. A 16-bit
+// day frame is over twice a night one, so neither stands in for the other there.
+function stillModeBpp(t, mode) {
+  const m = P.still_modes[t] || {}, other = m[mode === 'd' ? 'n' : 'd'];
+  if (m[mode]) return m[mode].bpp;
+  return t !== 'png16' && other ? other.bpp : stillEstimateBpp(t, P.jpgs_quality, mode);
+}
+
+// The size used for the current type: the mean still of the worst day. With continuous
+// capture that is the longest day when day frames are the bigger ones, else the longest
+// night; without it only the night is captured.
 function stillMb() {
-  const t = P.frame_file_type;
-  if (P.still_src[t] === 'estimate' || P.still_mb[t] == null) {
-    P.still_mb[t] = +(stillEstimateBpp(t, P.jpgs_quality) * P.width * P.height / 1048576).toFixed(2);
-    P.still_src[t] = 'estimate';
+  const t = stillType();
+  if (P.still_src[t] === 'set' && P.still_mb[t] != null) return P.still_mb[t];
+  const m = P.still_modes[t] || {};
+  let bpp, need;
+  if (!P.continuous_capture) { bpp = stillModeBpp(t, 'n'); need = [m.n || (t !== 'png16' && m.d)]; }
+  else {
+    const d = stillModeBpp(t, 'd'), n = stillModeBpp(t, 'n');
+    const nightH = d >= n ? (P.night_hours_min ?? P.night_hours) : P.night_hours;
+    bpp = (d * (24 - nightH) + n * nightH) / 24;
+    need = t === 'png16' ? [m.d, m.n] : [m.d || m.n];
   }
+  P.still_mb[t] = +(bpp * P.width * P.height / 1048576).toFixed(2);
+  P.still_src[t] = need.every(Boolean) ? 'measured' : (m.d || m.n) ? 'partly' : 'estimate';
   return P.still_mb[t];
 }
 
 function stillHint() {
-  const t = P.frame_file_type, src = P.still_src[t];
-  const what = src === 'measured' ? `measured: 90th percentile of ${fmt(P.still_n[t])} ${t} stills` :
-    src === 'set' ? 'set by hand' : `estimate — no ${t} stills on disk yet; measured after the first hour of them`;
+  const t = stillType(), src = P.still_src[t], m = P.still_modes[t] || {};
+  const name = t === 'png16' ? '16-bit PNG' : t;
+  const mb = (mode) => fmt(stillModeBpp(t, mode) * P.width * P.height / 1048576, 1) + ' MB' + (m[mode] ? '' : t !== 'png16' && (m.d || m.n) ? '' : ' (estimate)');
+  const modes = P.continuous_capture ? `day ${mb('d')}, night ${mb('n')}` : `night ${mb('n')}`;
+  const what = src === 'set' ? 'set by hand' :
+    src === 'estimate' ? `estimate — no ${name} stills on disk yet; measured after the first hour of them` :
+    `${name}: ${modes} — ${src === 'measured' ? 'measured' : 'partly measured'}, 90th percentile of ${fmt(P.still_n[t])} stills; the slider is the mean still of the worst day`;
   return `${what} · ${fmt(StorageSim.stillsBacklog(P), 1)} GB wait for the daily timelapse; continuous_capture_quota must hold ≥ ${fmt(StorageSim.stillsSafeQuota(P))} GB to keep them`;
+}
+
+// --- measured, not declared ----------------------------------------------------
+// the fullest hour of raw video on disk, as a bitrate: the largest station's
+function measuredMbps() {
+  const v = inputs.disks[diskIdx].stations.map((s) => s.measured && s.measured.video_mbps).filter(Boolean);
+  return v.length ? Math.max(...v) : null;
+}
+
+function otherHint() {
+  const o = inputs.disks[diskIdx].other;
+  if (!o) return 'not measured yet: everything on this disk that is not in a station\'s data_dir';
+  const pk = o.podsky;
+  const parts = [`measured: ${fmt(o.used_gb)} GB used, ${fmt(o.rms_gb)} GB of it the stations'`];
+  if (pk) parts.push(`podsky ${fmt(pk.gb, 1)} GB` + (pk.grows_gb >= 0.5 ? `, growing to ~${fmt(pk.gb + pk.grows_gb)} GB once it holds all the days it keeps (counted)` : ''));
+  return parts.join(' · ') + ' — RMS deletes none of it';
 }
 
 // the simulation's stills rate, from the config and the size of one still
@@ -314,8 +362,8 @@ function renderControls() {
       num = el('input'); num.type = 'number'; num.min = c.min; num.max = c.max; num.step = c.step;
       row.append(num, el('span', 'unit', c.unit || ''));
       range = el('input'); range.type = 'range'; range.min = c.min; range.max = c.max; range.step = c.step;
-      num.value = range.value = P.still_mb[P.frame_file_type];
-      const set = (v) => { if (!isFinite(v)) return; P.still_mb[P.frame_file_type] = v; P.still_src[P.frame_file_type] = 'set'; num.value = range.value = v; update(); };
+      num.value = range.value = stillMb();
+      const set = (v) => { if (!isFinite(v)) return; P.still_mb[stillType()] = v; P.still_src[stillType()] = 'set'; num.value = range.value = v; update(); };
       wrap._show = () => { if (document.activeElement !== num) num.value = range.value = stillMb(); };
       range.oninput = () => set(parseFloat(range.value));
       num.onchange = () => set(parseFloat(num.value));
@@ -383,7 +431,7 @@ const tuneOpts = (n) => ({ nice_days: T.nice_days, log_days: T.log_days, margin:
 function tradeoffKey() {
   return JSON.stringify([P.mbps, P.raw_video_save, P.continuous_capture, P.save_frames, P.night_hours, P.ff_gb, P.sessions,
     P.bz2_files_per_session, P.captured_gb, P.archived_gb, P.bz2_gb, P.frames_gb, P.stills_gb_per_hour, P.times_gb, P.logs_gb,
-    P.frame_file_type, P.frame_save_aligned_interval, P.jpgs_quality, P.still_mb[P.frame_file_type],
+    P.frame_file_type, P.frame_stack, P.frame_save_aligned_interval, P.jpgs_quality, P.still_mb[stillType()],
     P.stations, P.disk_gb, P.other_gb, T.nice_days, T.log_days, T.margin]);
 }
 
@@ -619,6 +667,16 @@ function findings(r) {
   if (r.quota_on && P.log_files_quota === 0) out.push(['bad', 'log_files_quota 0 deletes every log at each start.']);
   if (P.quota_management_enabled && !r.quota_on) out.push(['warn', 'quota_management_enabled is on but a quota is unset: RMS disables quota management entirely.']);
   if (P.raw_video_save && !P.mbps) out.push(['warn', 'No raw_video_bitrate_mbps: RMS estimates the video from the last days on disk, which lags any camera change. Declare it to simulate video.']);
+  const seen = measuredMbps();
+  if (P.raw_video_save && P.mbps && seen > P.mbps * 1.05)
+    out.push(['bad', `The raw video on disk runs at ${fmt(seen, 1)} Mbps, above the ${fmt(P.mbps, 1)} declared: each station writes ${fmt((seen - P.mbps) * 1e6 / 8 * 3600 * (P.continuous_capture ? 24 : P.night_hours) / StorageSim.GB)} GB a day more than simulated here. Set raw_video_bitrate_mbps to what the camera writes.`]);
+  const o = inputs.disks[diskIdx].other;
+  if (o && Math.abs(P.other_gb - Math.ceil(o.projected_gb)) < 1 && o.projected_gb >= 1)
+    out.push(['info', `${fmt(o.projected_gb)} GB of this disk is counted as not RMS's` + (o.podsky ? ` (podsky ${fmt(o.podsky.gb, 1)} GB` + (o.podsky.grows_gb >= 0.5 ? `, growing to ~${fmt(o.podsky.gb + o.podsky.grows_gb)}` : '') + ')' : '') + ': measured, and RMS deletes none of it.']);
+  else if (o && P.other_gb < o.other_gb - 1)
+    out.push(['bad', `"other data on the disk" is ${fmt(P.other_gb)} GB, but ${fmt(o.other_gb)} GB that is not RMS's is on it now.`]);
+  if (P.frame_stack > 1 && P.save_frames && P.still_src.png16 !== 'measured' && P.still_src.png16 !== 'set')
+    out.push(['warn', `frame_stack ${P.frame_stack}: the stills are 16-bit PNGs and their size is ${P.still_src.png16 === 'partly' ? 'only partly measured (one of day and night has not been seen yet)' : 'an estimate'}. Measure again after a full day of them.`]);
   const safe = StorageSim.stillsSafeQuota(P);
   if (r.stills_cut || (r.quota_on && safe && P.continuous_capture_quota < safe))
     out.push(['bad', `Stills are deleted before their timelapse is made: continuous_capture_quota deletes by file time across video, stills and frame times, and the oldest still waits ~25 h. It needs at least ~${fmt(safe)} GB (25 h of video + stills); it is ${fmt(P.continuous_capture_quota)} GB.`]);
