@@ -146,9 +146,9 @@ function controlSpec(d) {
     { autotune: true },
     { group: 'Camera', note: 'What each station writes. The bitrate is the one number RMS cannot know: declare what the camera really writes (often 20–25% above its nominal CBR).' },
     { key: 'raw_video_save', rms: true, type: 'bool' },
-    { key: 'mbps', rms: 'raw_video_bitrate_mbps', min: 0, max: 60, step: 0.5, unit: 'Mbps', nullable: true,
+    { key: 'mbps', rms: 'raw_video_bitrate_mbps', min: 0, max: 60, step: 0.5, unit: 'Mbps', nullable: true, measured: true,
       hint: () => { const c = d.stations.find((s) => s.camera_mbps); const m = measuredMbps();
-        return [c ? `camera encoder set to ${fmt(c.camera_mbps, 1)} Mbps` : '', m ? `the video on disk runs at ${fmt(m, 1)} Mbps (fullest hour of the last day)` : ''].filter(Boolean).join(' · '); } },
+        return [P.mbps != null && orig.raw_video_bitrate_mbps == null && P.mbps === detectedMbps() ? 'not declared in the files: taken from the video on disk, and written as raw_video_bitrate_mbps on Apply' : '',c ? `camera encoder set to ${fmt(c.camera_mbps, 1)} Mbps` : '', m ? `the video on disk runs at ${fmt(m, 1)} Mbps (fullest hour of the last day)` : ''].filter(Boolean).join(' · '); } },
     { key: 'continuous_capture', rms: true, type: 'bool', hint: () => P.continuous_capture ? 'raw video all day' : `raw video for the night (${fmt(P.night_hours, 1)} h at the longest)` },
     { key: 'save_frames', rms: true, type: 'bool' },
     { key: 'frame_file_type', rms: true, type: 'choice', choices: ['png', 'jpg'], hint: () => P.frame_stack > 1 ? 'not used: frame_stack saves 16-bit PNG whatever this says' : '' },
@@ -222,8 +222,11 @@ function initParams(keepMeasuredEdits) {
     ...stillParams(st),
     times_gb: +avg('times_gb', 0.01).toFixed(3), logs_gb: +avg('logs_gb', 0.01).toFixed(3) };
   delete P.raw_video_bitrate_mbps;
+  // raw video on and no bitrate declared: what the video on disk runs at stands in, so
+  // that it is simulated (and declared, on Apply) instead of weighing nothing
+  if (P.raw_video_save && P.mbps == null) P.mbps = detectedMbps();
   // a fresh measurement only moves the size sliders nobody touched
-  const MEASURED = ['sessions', 'bz2_files_per_session', 'captured_gb', 'archived_gb', 'bz2_gb', 'frames_gb', 'times_gb', 'logs_gb', 'other_gb'];
+  const MEASURED = ['sessions', 'bz2_files_per_session', 'captured_gb', 'archived_gb', 'bz2_gb', 'frames_gb', 'times_gb', 'logs_gb', 'other_gb', 'mbps'];
   if (keepMeasuredEdits && prev) {
     for (const k of Object.keys(prev)) if (!MEASURED.includes(k) && !/^still_/.test(k) || edited.has(k)) P[k] = prev[k];
     // per type: keep what the operator set, take fresh measurements for the rest
@@ -311,6 +314,12 @@ function measuredMbps() {
   return v.length ? Math.max(...v) : null;
 }
 
+// the bitrate to assume where none is declared: the measured one, rounded up to the slider's step
+function detectedMbps() {
+  const m = measuredMbps();
+  return m ? Math.ceil(m * 2 - 1e-9) / 2 : null;
+}
+
 function otherHint() {
   const o = inputs.disks[diskIdx].other;
   if (!o) return 'not measured yet: everything on this disk that is not in a station\'s data_dir';
@@ -385,7 +394,7 @@ function renderControls() {
       };
       range.oninput = () => set(parseFloat(range.value));
       num.onchange = () => set(parseFloat(num.value));
-      if (setBox) setBox.onchange = () => { P[c.key] = setBox.checked ? parseFloat(num.value) || 0 : null; update(); };
+      if (setBox) setBox.onchange = () => { P[c.key] = setBox.checked ? parseFloat(num.value) || 0 : null; if (c.measured) edited.add(c.key); update(); };
     }
     wrap.append(row);
     if (range) wrap.append(range);
@@ -485,7 +494,7 @@ function autotuneBox() {
   const tune = (n) => {
     deriveStills();
     const a = StorageSim.autotune(P, tuneOpts(n));
-    if (!a.ok) { say({ b: 'Does not fit: ', bad: true }, a.reason + '. Lower the bitrate, the operator days or the number of stations.'); return; }
+    if (!a.ok) { say({ b: a.noBitrate ? 'Cannot tune: ' : 'Does not fit: ', bad: true }, a.reason + (a.noBitrate ? '.' : '. Lower the bitrate, the operator days or the number of stations.')); return; }
     applyTune(a);
     T.live = true;
     T.said = ['Tuned: ', { b: a.video ? `${fmt(a.result.kept.video.min, 1)} days of raw video` : 'no raw video' }, ' and ',
@@ -495,7 +504,7 @@ function autotuneBox() {
 
   function refresh() {
     const r = tradeoffRange();
-    if (!r.ok) { split.style.display = 'none'; say({ b: 'Does not fit: ', bad: true }, r.reason + '. Lower the bitrate, the operator days or the number of stations.'); return; }
+    if (!r.ok) { split.style.display = 'none'; say({ b: r.noBitrate ? 'Cannot tune: ' : 'Does not fit: ', bad: true }, r.reason + (r.noBitrate ? '.' : '. Lower the bitrate, the operator days or the number of stations.')); return; }
     split.style.display = r.video && r.max > r.min ? '' : 'none';
     if (T.capt_nights == null || T.capt_nights > r.max) T.capt_nights = r.match;
     slider.min = r.min; slider.max = r.max; slider.value = T.capt_nights;
@@ -668,7 +677,8 @@ function findings(r) {
   if (r.quota_on && P.continuous_capture_quota === 0 && (P.raw_video_save || P.save_frames)) out.push(['bad', 'continuous_capture_quota 0 deletes all raw video, frames and frame times at every start (objectsToDeleteByTime has no "0 = off").']);
   if (r.quota_on && P.log_files_quota === 0) out.push(['bad', 'log_files_quota 0 deletes every log at each start.']);
   if (P.quota_management_enabled && !r.quota_on) out.push(['warn', 'quota_management_enabled is on but a quota is unset: RMS disables quota management entirely.']);
-  if (P.raw_video_save && !P.mbps) out.push(['warn', 'No raw_video_bitrate_mbps: RMS estimates the video from the last days on disk, which lags any camera change. Declare it to simulate video.']);
+  if (P.raw_video_save && !P.mbps) out.push(['bad', 'raw_video_save is on but no bitrate is set, so there is NO raw video in this simulation: the disk will hold far more than shown here. Nothing on disk to measure it from yet — set mbps to what the camera writes. (RMS itself estimates the video from the last days on disk, which lags any camera change.)']);
+  else if (P.raw_video_save && orig.raw_video_bitrate_mbps == null && P.mbps === detectedMbps()) out.push(['info', `raw_video_bitrate_mbps is not declared in the files: ${fmt(P.mbps, 1)} Mbps is taken from the video on disk (its fullest hour of the last day) and written on Apply.`]);
   if (r.quota_on && !(r.lost_per_day > 0.5) && StorageSim.budget(P) > P.disk_gb)
     out.push(['warn', `As measured this fits, but not if the measurements are low: every station at its rms_data_quota with its next capture's reserve written comes to ${fmt(StorageSim.budget(P))} GB` + (P.other_gb ? ` with the other data` : '') + (StorageSim.stillsTwice(P) ? ` (the waiting stills counted once)` : '') + ` on a ${fmt(P.disk_gb)} GB disk. The editor's main page warns about this sum; the auto-tune keeps under it.`]);
   const seen = measuredMbps();

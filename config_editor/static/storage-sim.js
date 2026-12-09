@@ -318,6 +318,8 @@
   }
 
   function autotune(p, o) {
+    // raw video that weighs nothing would give all the room to something else
+    if (p.raw_video_save && !p.mbps) return { ok: false, noBitrate: true, reason: 'raw_video_save is on but no bitrate is known, so the raw video cannot be given its room: set mbps (raw_video_bitrate_mbps) to what the camera writes' };
     const sp = { ...p, other_gb: (p.other_gb || 0) + (o.margin || 0) * p.disk_gb };
     const days = Math.min(240, Math.max(45, Math.ceil(Math.max(o.nice_days, o.log_days) * 2 + 14)));
     const vday = videoPerDay(p);
@@ -355,7 +357,7 @@
     const vday = videoPerDay(p);
     const at = (n) => autotune(p, { ...o, capt_nights: n });
     const one = at(1);
-    if (!one.ok) return { ok: false, reason: one.reason };
+    if (!one.ok) return { ok: false, reason: one.reason, noBitrate: one.noBitrate };
     const match = autotune(p, { ...o, capt_nights: null });
     if (!vday) return { ok: true, video: false, min: 1, max: match.N, match: match.N, night_cost_days: 0 };
     const cost = p.captured_gb / vday;            // days of video per captured night

@@ -32,6 +32,9 @@ function page(state) {
     hint: (k) => { const e = d.querySelector(`.ctl[data-key=${k}] .hint`); return e ? e.textContent : ''; },
     findings: [...d.querySelectorAll('ul.find li')].map((e) => e.textContent),
     tiles: [...d.querySelectorAll('.tile')].map((e) => e.textContent),
+    tune: () => d.querySelector('.grp.tune button.primary').click(),
+    tuneSays: () => d.querySelector('.grp.tune').textContent,
+    get tilesNow() { return [...d.querySelectorAll('.tile')].map((e) => e.textContent); },
     close: () => dom.window.close(),
   }), 800));
 }
@@ -70,6 +73,21 @@ function check(name, ok, detail) {
   for (const s of night.disks[0].stations) { s.settings.continuous_capture = false; s.measured.stills.png16.modes.n = { bpp: 1.0, files: 500, at: 1 }; }
   p = await page(night);
   check('night-only capture uses the night stills', Math.abs(p.value('still_mb') - 1.98) < 0.02 && !p.findings.some((f) => /partly measured/.test(f)), String(p.value('still_mb')));
+  p.close();
+
+  // raw video on and no bitrate in the files: the video on disk says 8.4 Mbps
+  const undeclared = JSON.parse(JSON.stringify(plain));
+  for (const s of undeclared.disks[0].stations) { s.settings.raw_video_bitrate_mbps = null; s.present.raw_video_bitrate_mbps = false; s.measured.video_mbps = 8.4; }
+  p = await page(undeclared);
+  check('an undeclared bitrate is taken from the video on disk, rounded up', !p.errors.length && p.value('mbps') === 8.5 && /taken from the video on disk/.test(p.hint('mbps')), `${p.value('mbps')} · ${p.hint('mbps')}`);
+  check('... simulated, and to be written', p.tiles.some((t) => /Raw video kept.*GB per station per day/.test(t)) && p.findings.some((f) => /not declared in the files: 8\.5 Mbps/.test(f)) && p.findings.some((f) => /raw_video_bitrate_mbps\s+unset → 8\.5/.test(f)), p.tiles[0] + ' | ' + p.findings.join(' | '));
+  p.close();
+  for (const s of undeclared.disks[0].stations) s.measured.video_mbps = null;
+  p = await page(undeclared);
+  check('no bitrate and no video on disk: said as a problem, not simulated as no video at all', p.value('mbps') === 0 && p.findings.some((f) => /NO raw video in this simulation/.test(f)), p.findings.join(' | '));
+  p.tune();
+  await new Promise((r) => setTimeout(r, 1500));
+  check('... and the auto-tune refuses', /Cannot tune: raw_video_save is on but no bitrate is known/.test(p.tuneSays()), p.tuneSays());
   p.close();
 
   console.log(failed ? `${failed} FAILED` : 'all passed');

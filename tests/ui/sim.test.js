@@ -100,6 +100,11 @@ ok(near(S.budget({ ...tb, other_gb: 100 }), 6 * (965 + S.reserve(tb) - S.stillsT
 }
 a = S.autotune(tb, { ...opts, capt_nights: 14 });
 ok(a.ok && a.result.kept.capt.min === 14 && a.D < S.autotune(tb, opts).D, 'fixed 14 captured nights: fewer raw video days');
+{
+  const blind = S.autotune({ ...tb, mbps: null }, opts);
+  ok(!blind.ok && blind.noBitrate && S.tradeoff({ ...tb, mbps: null }, opts).noBitrate, 'raw video on without a bitrate: no tune (it would give the video no room)');
+  ok(S.autotune({ ...tb, mbps: null, raw_video_save: false }, opts).ok, '... without raw video no bitrate is needed');
+}
 const tr = S.tradeoff(tb, opts);
 ok(tr.ok && tr.min === 1 && tr.max >= 10, 'trade-off: from 1 captured night up to where one day of video is left');
 ok(S.autotune(tb, { ...opts, capt_nights: tr.max }).ok && !S.autotune(tb, { ...opts, capt_nights: tr.max + 1 }).ok, '... the top of the range is the last that fits');
