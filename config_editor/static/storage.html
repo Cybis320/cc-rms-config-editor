@@ -574,8 +574,10 @@ function renderResults(r) {
   const range = (x, d = 1) => Math.abs(x.max - x.min) < 0.05 ? fmt(x.min, dp(x.min, d)) : `${fmt(x.min, dp(x.min, d))}–${fmt(x.max, dp(x.max, d))}`;
   tile('Raw video kept', P.raw_video_save && P.mbps ? range(kv) + ' d' : '–', P.raw_video_save && P.mbps ? `${fmt(r.vday)} GB per station per day` : 'raw_video_save off or no bitrate');
   tile('Captured nights kept', range(kc, 0), `${fmt(P.captured_gb, 1)} GB per night per station`);
-  const peakPct = 100 * r.peak_gb / P.disk_gb;
-  tile('Disk at its fullest', fmt(peakPct) + '%', `${fmt(r.peak_gb)} of ${fmt(P.disk_gb)} GB, just before cleanup`, peakPct > 99);
+  // the simulation's peak is RMS's data: the other data on the disk is there too
+  const other = P.other_gb || 0;
+  const peakPct = 100 * (r.peak_gb + other) / P.disk_gb;
+  tile('Disk at its fullest', fmt(peakPct) + '%', `${fmt(r.peak_gb + other)} of ${fmt(P.disk_gb)} GB, just before cleanup` + (other ? ` (${fmt(other)} GB of it not RMS's)` : ''), peakPct > 99);
   tile('Capture lost to a full disk', r.lost_per_day > 0.5 ? fmt(r.lost_per_day) + ' GB/day' : 'none', r.lost_per_day > 0.5 ? `on ${r.overflow_days} of the last 14 days` : 'in steady state', r.lost_per_day > 0.5);
   main.append(tiles);
 
@@ -668,7 +670,7 @@ function findings(r) {
   if (P.quota_management_enabled && !r.quota_on) out.push(['warn', 'quota_management_enabled is on but a quota is unset: RMS disables quota management entirely.']);
   if (P.raw_video_save && !P.mbps) out.push(['warn', 'No raw_video_bitrate_mbps: RMS estimates the video from the last days on disk, which lags any camera change. Declare it to simulate video.']);
   if (r.quota_on && !(r.lost_per_day > 0.5) && StorageSim.budget(P) > P.disk_gb)
-    out.push(['warn', `As measured this fits, but not if the measurements are low: every station at its rms_data_quota with its next capture's reserve written comes to ${fmt(StorageSim.budget(P))} GB` + (P.other_gb ? ` with the other data` : '') + ` on a ${fmt(P.disk_gb)} GB disk. The editor's main page warns about this sum; the auto-tune keeps under it.`]);
+    out.push(['warn', `As measured this fits, but not if the measurements are low: every station at its rms_data_quota with its next capture's reserve written comes to ${fmt(StorageSim.budget(P))} GB` + (P.other_gb ? ` with the other data` : '') + (StorageSim.stillsTwice(P) ? ` (the waiting stills counted once)` : '') + ` on a ${fmt(P.disk_gb)} GB disk. The editor's main page warns about this sum; the auto-tune keeps under it.`]);
   const seen = measuredMbps();
   if (P.raw_video_save && P.mbps && seen > P.mbps * 1.05)
     out.push(['bad', `The raw video on disk runs at ${fmt(seen, 1)} Mbps, above the ${fmt(P.mbps, 1)} declared: each station writes ${fmt((seen - P.mbps) * 1e6 / 8 * 3600 * (P.continuous_capture ? 24 : P.night_hours) / StorageSim.GB)} GB a day more than simulated here. Set raw_video_bitrate_mbps to what the camera writes.`]);
@@ -721,8 +723,9 @@ function drawChart(box, r) {
     base = top;
   }
   // disk size and fullest-point line
-  svg.append(svgEl('line', { x1: m.l, x2: W - m.r, y1: y(P.disk_gb), y2: y(P.disk_gb), stroke: 'var(--muted)', 'stroke-width': 2, 'stroke-dasharray': '6 4' }));
-  const dl = svgEl('text', { x: W - m.r - 4, y: y(P.disk_gb) - 5, 'text-anchor': 'end' }); dl.textContent = `disk ${fmt(P.disk_gb)} GB`; svg.append(dl);
+  const room = P.disk_gb - (P.other_gb || 0);     // the chart stacks RMS's data: the line is the room it has
+  svg.append(svgEl('line', { x1: m.l, x2: W - m.r, y1: y(room), y2: y(room), stroke: 'var(--muted)', 'stroke-width': 2, 'stroke-dasharray': '6 4' }));
+  const dl = svgEl('text', { x: W - m.r - 4, y: y(room) - 5, 'text-anchor': 'end' }); dl.textContent = P.other_gb ? `room for RMS ${fmt(room)} GB (disk ${fmt(P.disk_gb)} − ${fmt(P.other_gb)} other)` : `disk ${fmt(P.disk_gb)} GB`; svg.append(dl);
   let pk = ''; r.series.forEach((d, i) => { pk += (i ? 'L' : 'M') + x(i) + ',' + y(d.peak); });
   svg.append(svgEl('path', { d: pk, fill: 'none', stroke: 'var(--text)', 'stroke-width': 2, 'stroke-linejoin': 'round' }));
   // days with lost capture

@@ -294,6 +294,14 @@ nights weigh. It costs retention (about a quarter of the raw video days on a
 six-station 1.8 TB disk), and a tuned disk never raises the banner. Settings that
 fit as measured but not by the sum get a note on the page.
 
+The waiting stills are counted once in that sum, by the tune and by the banner.
+A day of them is on disk at cleanup, inside `continuous_capture_quota`, and the
+reserve (3 GB + `extra_space_gb`) holds room for the next day's; but those take
+the place of the ones the timelapse removes, so quota and reserve never hold
+both. Counting both cost two captured nights per station on a disk with 64 GB of
+16-bit stills each. A day whose timelapse is not made does leave two days of
+stills on disk; the quota deletes the older ones at the next cleanup.
+
 Sliders start at the values in the files (the most common one when stations
 differ, which the page points out). **Apply to stations** writes only what you
 moved, to every station on that disk whose value differs, with the usual backup

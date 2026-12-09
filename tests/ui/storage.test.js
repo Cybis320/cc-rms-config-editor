@@ -49,6 +49,7 @@ function check(name, ok, detail) {
   check('frame_stack: stills are sized as 16-bit PNGs though frame_file_type says jpg', p.value('still_mb') > 2.5 && /16-bit PNG: day .* night .*\(estimate\)/.test(p.hint('still_mb')), `${p.value('still_mb')} · ${p.hint('still_mb')}`);
   check('... and frame_stack is shown, the unseen mode said', p.value('frame_stack') === 8 && p.findings.some((f) => /only partly measured/.test(f)));
   check('other data on the disk is the measured, with podsky\'s growth', p.value('other_gb') === 196 && /podsky 27\.0 GB, growing to ~75 GB/.test(p.hint('other_gb')), p.hint('other_gb'));
+  check('the fullest point counts the other data', p.tiles.some((f) => /Disk at its fullest.*196 GB of it not RMS's/.test(f)), p.tiles.join(' | '));
   check('... and said in the findings', p.findings.some((f) => /196 GB of this disk is counted as not RMS's \(podsky/.test(f)));
   check('raw video above the declared bitrate is a problem', p.findings.some((f) => /runs at 12\.0 Mbps, above the 8\.0 declared/.test(f)), p.findings.join('\n     '));
   check('the settings that looked fine do not fit', p.findings.some((f) => /The disk fills during capture/.test(f)));

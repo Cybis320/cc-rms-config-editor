@@ -88,7 +88,10 @@ def test_shared_disk_overcommitted_is_flagged_and_suggestion_fits(tmp_path):
     sug = g["suggestion"]
     assert sug["ok"]
     per = sug["per_station_gb"]
-    assert 6 * per + g["sum_reserve_gb"] <= 7392 * (1 - storage.DISK_MARGIN)
+    # the waiting stills are in the quota and in the reserve (3 GB + extra_space_gb 120): once
+    assert g["stills_twice_gb"] == pytest.approx(6 * g["stations"][0]["stills_gb"]) and g["stills_twice_gb"] > 6 * 3
+    assert 6 * per + g["sum_reserve_gb"] - g["stills_twice_gb"] <= 7392 * (1 - storage.DISK_MARGIN)
+    assert 6 * (per + 1) + g["sum_reserve_gb"] - g["stills_twice_gb"] > 7392 * (1 - storage.DISK_MARGIN)
     a = sug["stations"]["US005A"]
     assert a["rms_data_quota"] == per
     assert a["continuous_capture_quota"] == 681 + per - 965   # the captured/archive/log split is kept
@@ -318,7 +321,7 @@ def test_other_data_counts_against_the_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_measured", None)
     fleet, disk = fleet_of(tmp_path, n=6, total_gb=20000)
     g = storage.plan(fleet, disk)["disks"][0]
-    room = g["total_gb"] - g["sum_quota_gb"] - g["sum_reserve_gb"]
+    room = g["total_gb"] - g["sum_quota_gb"] - g["sum_reserve_gb"] + g["stills_twice_gb"]
     assert g["fits"] and room > 10
     storage._cache()[storage._disk_key(g["mount"])] = {
         "at": 1.0, "v": storage.MEASURE_VERSION,
@@ -330,3 +333,26 @@ def test_other_data_counts_against_the_disk(tmp_path, monkeypatch):
     msg = storage.checks(fleet, disk)[0]["message"]
     assert "not RMS's (podsky 20 GB, growing to 25)" in msg
     assert storage.sim_inputs(fleet, disk)["disks"][0]["other"]["projected_gb"] == pytest.approx(room + 5)
+
+
+def test_waiting_stills_as_the_page_counts_them(tmp_path):
+    s = {"save_frames": True, "frame_stack": 8, "frame_file_type": "jpg", "frame_interval": 5.0, "jpgs_quality": 90,
+         "width": 1920, "height": 1080, "continuous": True, "night_hours": 13.26, "night_hours_min": 8.76,
+         "quota_on": True, "extra_gb": 68, "quotas": {"continuous_capture_quota": 72}}
+    px = 1920 * 1080
+    # 16-bit stacks, day measured on one station of the disk and night never seen: the
+    # largest day p90, the night estimate, mixed for the longest day, 25 h of them
+    seen = [{"png16": {"modes": {"d": {"bpp": 2.2, "files": 9}}}}, {"png16": {"modes": {"d": {"bpp": 2.4, "files": 9}}}}, None]
+    mean = (2.4 * (24 - 8.76) + 1.1 * 8.76) / 24
+    assert storage.stills_backlog_gb(s, seen) == pytest.approx(720 * mean * px / GB * 25)
+    # only at night without continuous capture; nothing without save_frames
+    assert storage.stills_backlog_gb({**s, "continuous": False}, seen) == pytest.approx(720 * 1.1 * px / GB * 14.26)
+    assert storage.stills_backlog_gb({**s, "save_frames": False}, seen) == 0
+    # an 8-bit type: the mode on disk stands in for the other
+    jpg = [{"jpg": {"modes": {"x": {"bpp": 0.1, "files": 9}}}}]
+    assert storage.stills_backlog_gb({**s, "frame_stack": 1}, jpg) == pytest.approx(720 * 0.1 * px / GB * 25)
+    # in both the quota and the reserve: no more than either holds
+    assert storage.stills_twice_gb(s, 64.0) == 64.0
+    assert storage.stills_twice_gb({**s, "extra_gb": 6}, 64.0) == 9.0
+    assert storage.stills_twice_gb({**s, "quotas": {"continuous_capture_quota": 30}}, 64.0) == 30.0
+    assert storage.stills_twice_gb({**s, "quota_on": False}, 64.0) == 0.0

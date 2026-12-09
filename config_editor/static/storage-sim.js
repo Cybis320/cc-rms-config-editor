@@ -58,8 +58,19 @@
   // The worst the disk can come to hold: every station at its rms_data_quota with its
   // next capture's reserve written, beside the other data. The editor's banner warns
   // when this is more than the disk (storage.py: plan), whatever is measured.
+  //
+  // The stills are counted once. A day of them waits for its timelapse: it is on disk
+  // at cleanup, inside continuous_capture_quota, and the reserve (3 GB + extra_space_gb)
+  // holds room for the next day's — but those take the place of the ones the timelapse
+  // removes, so quota and reserve never hold both. (A day whose timelapse is not made
+  // leaves two days of stills; the quota deletes the older at the next cleanup.)
+  function stillsTwice(p) {
+    if (!p.save_frames || !quotaOn(p)) return 0;
+    return Math.max(0, Math.min(stillsBacklog(p), 3 + (p.extra_space_gb || 0), p.continuous_capture_quota));
+  }
+
   function budget(p) {
-    return Math.max(1, Math.round(p.stations)) * ((p.rms_data_quota || 0) + reserve(p)) + (p.other_gb || 0);
+    return Math.max(1, Math.round(p.stations)) * ((p.rms_data_quota || 0) + reserve(p) - stillsTwice(p)) + (p.other_gb || 0);
   }
 
   // The smallest continuous_capture_quota that keeps every still until its timelapse:
@@ -353,7 +364,7 @@
     return { ok: true, video: true, min: 1, max, match: Math.min(max, match.N), night_cost_days: cost };
   }
 
-  const api = { simulate, tradeoff, reserve, budget, videoPerDay, stillsBacklog, stillsSafeQuota, quotaOn, capturedAllowance, autotune, tuneFor, GB, CATS };
+  const api = { simulate, tradeoff, reserve, budget, stillsTwice, videoPerDay, stillsBacklog, stillsSafeQuota, quotaOn, capturedAllowance, autotune, tuneFor, GB, CATS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.StorageSim = api;
 })(this);

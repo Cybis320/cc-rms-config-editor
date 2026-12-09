@@ -18,6 +18,10 @@ station can sit at its rms_data_quota and still have its reserve free:
 
     sum(rms_data_quota) + sum(reserve) + other data <= disk size
 
+less the stills counted twice in it: the day of stills waiting for its timelapse is
+inside continuous_capture_quota, and the reserve (3 GB + extra_space_gb) holds room
+for the next day's, which only take the place of the ones the timelapse removes.
+
 Two things RMS does not count are measured from the disk instead of assumed:
 
     stills        the saved frames waiting for their timelapse. With frame_stack they
@@ -193,6 +197,12 @@ def station(tid: str, cf, config_dir: Path) -> dict:
         "needs_mbps": raw_video and not mbps,
         "night_hours": night_h,
         "night_hours_min": night_min_h,
+        "save_frames": save_frames,
+        "width": width, "height": height,
+        "frame_stack": _num(val("Capture", "frame_stack")) or 1,
+        "frame_file_type": str(val("Capture", "frame_file_type", "jpg")).strip().lower(),
+        "frame_interval": _num(val("Capture", "frame_save_aligned_interval")) or 5.0,
+        "jpgs_quality": _num(val("Capture", "jpgs_quality")) or 90,
         "video_hours": video_h,
         "video_gb": video_gb,
         "ff_gb": ff_gb,
@@ -207,6 +217,55 @@ def station(tid: str, cf, config_dir: Path) -> dict:
     }
 
 
+def _still_estimate_bpp(kind: str, quality: float, mode: str) -> float:
+    """Bytes per pixel of a still nobody has measured: storage.html's stillEstimateBpp."""
+    if kind == "png16":
+        return 2.6 if mode == "d" else 1.1
+    if kind == "png":
+        return 1.0
+    q = max(50, min(100, quality or 90))
+    return (0.09 + (q - 90) / 10 * 0.19 if q >= 90 else 0.04 + (q - 50) / 40 * 0.05) * 1.25
+
+
+def stills_backlog_gb(s: dict, measured: list[dict]) -> float:
+    """GB of stills one station has waiting for its timelapse, as the Storage page counts
+    them (storage.html: stillMb, storage-sim.js: stillsBacklog): the mean still of the
+    worst day, from the largest p90 measured on the disk per mode (``measured``: the
+    stations' ``stills``), estimated where a mode was never seen.
+    """
+    if not s["save_frames"]:
+        return 0.0
+    kind = "png16" if s["frame_stack"] > 1 else s["frame_file_type"]
+    seen = {}
+    for mode in ("d", "n"):
+        v = [m[kind]["modes"].get(mode) or m[kind]["modes"].get("x") for m in measured if m and kind in m]
+        v = [x["bpp"] for x in v if x]
+        seen[mode] = max(v) if v else None
+
+    def bpp(mode):
+        other = seen["n" if mode == "d" else "d"]
+        if seen[mode] is not None:
+            return seen[mode]
+        return other if kind != "png16" and other is not None else _still_estimate_bpp(kind, s["jpgs_quality"], mode)
+
+    if not s["continuous"]:
+        mean, hours = bpp("n"), s["night_hours"]
+    else:
+        d, n = bpp("d"), bpp("n")
+        night = s["night_hours_min"] if d >= n else s["night_hours"]
+        mean, hours = (d * (24 - night) + n * night) / 24, 24.0
+    per_hour = 3600 / max(1.0, s["frame_interval"]) * mean * s["width"] * s["height"] / GB
+    return per_hour * (hours + 1)
+
+
+def stills_twice_gb(s: dict, backlog: float) -> float:
+    """The part of a station's waiting stills that is both in its quota and in its
+    reserve (storage-sim.js: stillsTwice): counted once in the disk's sum."""
+    if not s["save_frames"] or not s["quota_on"]:
+        return 0.0
+    return max(0.0, min(backlog, FRAMES_GB + s["extra_gb"], s["quotas"]["continuous_capture_quota"]))
+
+
 def plan(fleet, disk=disk_of) -> dict:
     """Per-disk groups of stations, each with its budget and, when it can be judged, a
     suggestion: one rms_data_quota for every station that makes the disk fit, with the
@@ -214,14 +273,18 @@ def plan(fleet, disk=disk_of) -> dict:
     archive, bz2 and log allowances stay as they are.
     """
     groups: dict = {}
+    cache = _cache()
+    jobs = {t.id: j for t, j in zip([t for t in fleet.targets if not t.shared], _jobs(fleet))}
     for t in fleet.targets:
         if t.shared:
             continue
         s = station(t.id, fleet.files[t.id], t.path.parent)
         d = disk(s["data_dir"])
         key = d["key"] if d else ("?", s["data_dir"])
-        g = groups.setdefault(key, {"disk": d, "stations": []})
+        g = groups.setdefault(key, {"disk": d, "stations": [], "stills": []})
         g["stations"].append(s)
+        hit = cache.get(jobs[t.id][0])
+        g["stills"].append(hit["sizes"].get("stills") if _current(hit) else None)
 
     out = []
     for g in groups.values():
@@ -229,10 +292,15 @@ def plan(fleet, disk=disk_of) -> dict:
         judgeable = d is not None and all(s["quota_on"] and not s["needs_mbps"] for s in st)
         sum_quota = sum(s["quotas"]["rms_data_quota"] for s in st) if judgeable else None
         sum_reserve = sum(s["reserve_gb"] for s in st)
+        for s in st:
+            s["stills_gb"] = stills_backlog_gb(s, g["stills"])
+            s["stills_twice_gb"] = stills_twice_gb(s, s["stills_gb"])
+        twice = sum(s["stills_twice_gb"] for s in st)
         other = other_of(d["mount"]) if d else None
         other_gb = other["projected_gb"] if other else 0.0
         entry = {"mount": d["mount"] if d else None,
                  "other_gb": other_gb, "other": other,
+                 "stills_twice_gb": twice,
                  "total_gb": d["total_gb"] if d else None,
                  "free_gb": d["free_gb"] if d else None,
                  "stations": st,
@@ -241,8 +309,8 @@ def plan(fleet, disk=disk_of) -> dict:
                  "sum_reserve_gb": sum_reserve,
                  "fits": None, "suggestion": None}
         if judgeable:
-            entry["fits"] = sum_quota + sum_reserve + other_gb <= d["total_gb"]
-            per = math.floor((d["total_gb"] * (1 - DISK_MARGIN) - sum_reserve - other_gb) / len(st))
+            entry["fits"] = sum_quota + sum_reserve - twice + other_gb <= d["total_gb"]
+            per = math.floor((d["total_gb"] * (1 - DISK_MARGIN) - sum_reserve + twice - other_gb) / len(st))
             sug = {}
             for s in st:
                 cc = s["quotas"]["continuous_capture_quota"] + per - s["quotas"]["rms_data_quota"]
@@ -269,6 +337,8 @@ def checks(fleet, disk=disk_of) -> list[dict]:
             also = ", next to %.0f GB that is not RMS's%s" % (
                 g["other_gb"], " (podsky %.0f GB, growing to %.0f)" % (pk["gb"], pk["gb"] + pk["grows_gb"])
                 if pk and pk["grows_gb"] >= 1 else " (podsky %.0f GB of it)" % pk["gb"] if pk and pk["gb"] >= 1 else "")
+        if g["stills_twice_gb"] >= 1:
+            also += ", the %.0f GB of waiting stills that both hold counted once" % g["stills_twice_gb"]
         out.append({"station": "disk %s" % g["mount"], "option": "rms_data_quota", "section": "Capture",
                     "page": "/storage",
                     "message": "the %d station%s on it may hold %.0f GB (rms_data_quota) and each reserves room for "
@@ -276,7 +346,8 @@ def checks(fleet, disk=disk_of) -> list[dict]:
                                "make room, so RMS's free-space loop deletes the rest at capture start, from whichever "
                                "station starts first (and if the bitrate is higher than declared, the disk fills)"
                                % (n, "s" if n > 1 else "", g["sum_quota_gb"], g["sum_reserve_gb"], also,
-                                  g["sum_quota_gb"] + g["sum_reserve_gb"] + g["other_gb"], g["total_gb"])})
+                                  g["sum_quota_gb"] + g["sum_reserve_gb"] - g["stills_twice_gb"] + g["other_gb"],
+                                  g["total_gb"])})
     return out
 
 

@@ -184,9 +184,10 @@ def cmd_storage(args: argparse.Namespace) -> None:
             if not missing:
                 print("   quota management is off (or incomplete) for some station: nothing to judge")
             continue
-        total = g["sum_quota_gb"] + g["sum_reserve_gb"] + g["other_gb"]
-        print("   quotas %.0f + reserves %.0f%s = %.0f GB of %.0f: %s" % (
+        total = g["sum_quota_gb"] + g["sum_reserve_gb"] - g["stills_twice_gb"] + g["other_gb"]
+        print("   quotas %.0f + reserves %.0f%s%s = %.0f GB of %.0f: %s" % (
             g["sum_quota_gb"], g["sum_reserve_gb"],
+            " - stills in both %.0f" % g["stills_twice_gb"] if g["stills_twice_gb"] >= 1 else "",
             " + other data %.0f" % g["other_gb"] if g["other_gb"] >= 1 else "",
             total, g["total_gb"], "fits" if g["fits"] else "DOES NOT FIT"))
         sug = g["suggestion"]

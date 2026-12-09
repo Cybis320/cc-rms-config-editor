@@ -85,7 +85,9 @@ ok(rm.lost_per_day > 0 || Object.values(rm.binding).some((x) => x.includes('free
 // the quotas and reserves add up to no more than the disk less the margin: the banner's
 // sum, which holds whatever the nights really weigh
 ok(S.budget(a.settings) <= tb.disk_gb * 0.97, '... and every station at its quota plus its reserve still fits the disk less the margin');
-ok(near(S.budget({ ...tb, other_gb: 100 }), 6 * (965 + S.reserve(tb)) + 100, 1e-6), 'budget: stations x (rms_data_quota + reserve) + other data');
+ok(near(S.stillsTwice(tb), S.stillsBacklog(tb), 1e-9) && S.stillsTwice({ ...tb, extra_space_gb: 6 }) === 9 && S.stillsTwice({ ...tb, save_frames: false }) === 0,
+  'the waiting stills are in the quota and in the reserve: as much as both hold');
+ok(near(S.budget({ ...tb, other_gb: 100 }), 6 * (965 + S.reserve(tb) - S.stillsTwice(tb)) + 100, 1e-6), 'budget: stations x (rms_data_quota + reserve, the stills once) + other data');
 {
   // nights measured far smaller than the FF files RMS reserves room for: the simulation
   // alone would let the quotas grow past what the sum allows
