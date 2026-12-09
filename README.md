@@ -286,6 +286,14 @@ evenly on every station), with at least a day of raw video — otherwise it says
 it does not fit. It only moves the sliders; review, then **Apply**.
 `#tune` in the URL (`/storage#tune`) runs it on arrival.
 
+The tune also keeps the banner's sum under the disk less the spare margin: every
+station at its `rms_data_quota` with its next capture's reserve written, plus the
+other data. The simulation rests on measured sizes, and a disk tuned to what was
+measured filled when the measurements were wrong; the sum holds whatever the
+nights weigh. It costs retention (about a quarter of the raw video days on a
+six-station 1.8 TB disk), and a tuned disk never raises the banner. Settings that
+fit as measured but not by the sum get a note on the page.
+
 Sliders start at the values in the files (the most common one when stations
 differ, which the page points out). **Apply to stations** writes only what you
 moved, to every station on that disk whose value differs, with the usual backup

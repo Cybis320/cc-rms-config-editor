@@ -55,6 +55,13 @@
     return p.stills_gb_per_hour * ((p.continuous_capture ? 24 : p.night_hours) + 1);
   }
 
+  // The worst the disk can come to hold: every station at its rms_data_quota with its
+  // next capture's reserve written, beside the other data. The editor's banner warns
+  // when this is more than the disk (storage.py: plan), whatever is measured.
+  function budget(p) {
+    return Math.max(1, Math.round(p.stations)) * ((p.rms_data_quota || 0) + reserve(p)) + (p.other_gb || 0);
+  }
+
   // The smallest continuous_capture_quota that keeps every still until its timelapse:
   // the oldest waits ~25 h, and the video, frame times and timelapses written beside it
   // count toward the same quota
@@ -254,7 +261,11 @@
   // fixed number of days. The precious two get all that is left once the stills
   // backlog, the next capture's reserve and a margin are set aside — the most for
   // which the simulation shows nothing lost to a full disk and the free-space loop
-  // never deleting (so the quotas do it, evenly on every station).
+  // never deleting (so the quotas do it, evenly on every station), AND for which the
+  // quotas and reserves add up to no more than the disk less the margin (budget):
+  // the simulation rests on measured sizes, and a disk tuned to what was measured
+  // filled when the measurements were wrong. The sum holds whatever the nights weigh,
+  // and it is the editor's banner check, so a tuned disk never raises it.
   //
   // o: { nice_days, log_days, margin, capt_nights (null: as many nights as raw video days) }
   function tuneFor(p, o, D) {
@@ -303,14 +314,16 @@
       const t = tuneFor(p, o, D);
       const r = simulate({ ...t.q, other_gb: sp.other_gb }, days);
       const loop = Object.values(r.binding).some((rules) => rules.includes('free space'));
-      return { ok: r.lost_per_day === 0 && !loop && !r.stills_cut && r.kept.capt.min >= t.N - 0.01, t, r };
+      const fits = budget(t.q) <= p.disk_gb * (1 - (o.margin || 0)) + 1e-9;
+      return { ok: fits && r.lost_per_day === 0 && !loop && !r.stills_cut && r.kept.capt.min >= t.N - 0.01, fits, t, r };
     };
     // D: days of raw video (or nights of CapturedFiles without raw video); largest that passes
     // at least a day: less, and last night's raw video can be gone before anyone looks
     const MIN = 1;
     let lo = MIN, hi = 60, best = null;
     const g0 = good(MIN);
-    if (!g0.ok) return { ok: false, reason: 'no room: not even one day of raw video and one captured night fit next to the operator data and the reserve', result: g0.r };
+    if (!g0.ok) return { ok: false, reason: 'no room: not even one day of raw video and one captured night fit next to the operator data and the reserve' +
+      (g0.fits ? '' : ` (the quotas and reserves alone would come to ${Math.round(budget(g0.t.q))} GB)`), result: g0.r };
     best = g0;
     for (let i = 0; i < 16; i++) {
       const mid = (lo + hi) / 2;
@@ -340,7 +353,7 @@
     return { ok: true, video: true, min: 1, max, match: Math.min(max, match.N), night_cost_days: cost };
   }
 
-  const api = { simulate, tradeoff, reserve, videoPerDay, stillsBacklog, stillsSafeQuota, quotaOn, capturedAllowance, autotune, tuneFor, GB, CATS };
+  const api = { simulate, tradeoff, reserve, budget, videoPerDay, stillsBacklog, stillsSafeQuota, quotaOn, capturedAllowance, autotune, tuneFor, GB, CATS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.StorageSim = api;
 })(this);

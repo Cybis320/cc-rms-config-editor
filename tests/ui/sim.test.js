@@ -81,11 +81,25 @@ ok(a.settings.continuous_capture_quota >= S.stillsSafeQuota(tb) && !a.result.sti
 ok(a.settings.arch_dirs_to_keep === 14 && a.settings.bz2_files_to_keep === 28 && a.settings.logdays_to_keep === 30, '... operator data by count: 14 nights, 28 bz2 files, 30 days of logs');
 let more = S.tuneFor(tb, opts, a.D + 0.3);
 let rm = S.simulate({ ...more.q, other_gb: 0.03 * tb.disk_gb }, 74);
-ok(rm.lost_per_day > 0 || Object.values(rm.binding).some((x) => x.includes('free space')) || rm.kept.capt.min < more.N, '... and it is the most: 0.3 day more no longer fits');
+ok(rm.lost_per_day > 0 || Object.values(rm.binding).some((x) => x.includes('free space')) || rm.kept.capt.min < more.N || S.budget(more.q) > tb.disk_gb * 0.97, '... and it is the most: 0.3 day more no longer fits');
+// the quotas and reserves add up to no more than the disk less the margin: the banner's
+// sum, which holds whatever the nights really weigh
+ok(S.budget(a.settings) <= tb.disk_gb * 0.97, '... and every station at its quota plus its reserve still fits the disk less the margin');
+ok(near(S.budget({ ...tb, other_gb: 100 }), 6 * (965 + S.reserve(tb)) + 100, 1e-6), 'budget: stations x (rms_data_quota + reserve) + other data');
+{
+  // nights measured far smaller than the FF files RMS reserves room for: the simulation
+  // alone would let the quotas grow past what the sum allows
+  const small = { ...tb, captured_gb: 5, disk_gb: 5000 };
+  const t = S.autotune(small, opts);
+  const sim = S.simulate({ ...S.tuneFor(small, opts, t.D + 0.2).q, other_gb: 0.03 * small.disk_gb }, 74);
+  ok(t.ok && S.budget(t.settings) <= small.disk_gb * 0.97 && sim.lost_per_day === 0 && S.budget(S.tuneFor(small, opts, t.D + 0.2).q) > small.disk_gb * 0.97,
+    '... it is the sum that stops the tune where the simulation would still fit');
+  ok(S.autotune({ ...small, other_gb: 300 }, opts).D < t.D, '... and other data on the disk comes off it');
+}
 a = S.autotune(tb, { ...opts, capt_nights: 14 });
 ok(a.ok && a.result.kept.capt.min === 14 && a.D < S.autotune(tb, opts).D, 'fixed 14 captured nights: fewer raw video days');
 const tr = S.tradeoff(tb, opts);
-ok(tr.ok && tr.min === 1 && tr.max > 14, 'trade-off: from 1 captured night up to where one day of video is left');
+ok(tr.ok && tr.min === 1 && tr.max >= 10, 'trade-off: from 1 captured night up to where one day of video is left');
 ok(S.autotune(tb, { ...opts, capt_nights: tr.max }).ok && !S.autotune(tb, { ...opts, capt_nights: tr.max + 1 }).ok, '... the top of the range is the last that fits');
 ok(near(S.autotune(tb, { ...opts, capt_nights: tr.max }).D, 1, 0.35), '... and leaves about a day of raw video');
 ok(S.autotune(tb, { ...opts, capt_nights: 1 }).D > S.autotune(tb, { ...opts, capt_nights: 10 }).D, '... fewer nights, more video');

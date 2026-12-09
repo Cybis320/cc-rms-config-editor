@@ -452,7 +452,7 @@ function applyTune(a) {
 function autotuneBox() {
   const g = el('div', 'grp tune');
   g.append(el('h3', '', 'Auto-tune (optional)'));
-  g.append(el('p', '', 'Raw video and CapturedFiles are not uploaded and are lost on deletion: they share all the room left once the operator data, a day of stills, the next capture\'s reserve and a margin are set aside — the most for which the simulation loses nothing to a full disk and the free-space loop never deletes. Assumes every station on the disk alike, at the bitrate and sizes below. Timelapses and frame times are kept as long as the raw video (they share its quota).'));
+  g.append(el('p', '', 'Raw video and CapturedFiles are not uploaded and are lost on deletion: they share all the room left once the operator data, a day of stills, the next capture\'s reserve and a margin are set aside, counting every quota as full — the most for which the simulation loses nothing to a full disk and the free-space loop never deletes. Assumes every station on the disk alike, at the bitrate and sizes below. Timelapses and frame times are kept as long as the raw video (they share its quota).'));
   const row = (label, input, unit) => { const w = el('div', 'ctl'); const r = el('div', 'row'); r.append(el('span', 'name plain', label), input); if (unit) r.append(el('span', 'unit', unit)); w.append(r); return w; };
   const num = (key, min, max, step) => {
     const i = el('input'); i.type = 'number'; i.min = min; i.max = max; i.step = step; i.value = T[key];
@@ -667,6 +667,8 @@ function findings(r) {
   if (r.quota_on && P.log_files_quota === 0) out.push(['bad', 'log_files_quota 0 deletes every log at each start.']);
   if (P.quota_management_enabled && !r.quota_on) out.push(['warn', 'quota_management_enabled is on but a quota is unset: RMS disables quota management entirely.']);
   if (P.raw_video_save && !P.mbps) out.push(['warn', 'No raw_video_bitrate_mbps: RMS estimates the video from the last days on disk, which lags any camera change. Declare it to simulate video.']);
+  if (r.quota_on && !(r.lost_per_day > 0.5) && StorageSim.budget(P) > P.disk_gb)
+    out.push(['warn', `As measured this fits, but not if the measurements are low: every station at its rms_data_quota with its next capture's reserve written comes to ${fmt(StorageSim.budget(P))} GB` + (P.other_gb ? ` with the other data` : '') + ` on a ${fmt(P.disk_gb)} GB disk. The editor's main page warns about this sum; the auto-tune keeps under it.`]);
   const seen = measuredMbps();
   if (P.raw_video_save && P.mbps && seen > P.mbps * 1.05)
     out.push(['bad', `The raw video on disk runs at ${fmt(seen, 1)} Mbps, above the ${fmt(P.mbps, 1)} declared: each station writes ${fmt((seen - P.mbps) * 1e6 / 8 * 3600 * (P.continuous_capture ? 24 : P.night_hours) / StorageSim.GB)} GB a day more than simulated here. Set raw_video_bitrate_mbps to what the camera writes.`]);
